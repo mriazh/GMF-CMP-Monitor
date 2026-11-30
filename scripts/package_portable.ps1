@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.1.0",
+    [string]$Version = "1.1.2",
     [switch]$Force,
     [switch]$Upload
 )
@@ -31,6 +31,7 @@ $AllowedFiles = @(
     "main.py",
     "cmp_auth.py",
     "dashboard_monitor.py",
+    "diagnostics.py",
     "imap_client.py",
     "network_diag.py",
     "network_probe.py",

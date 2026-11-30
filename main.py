@@ -26,11 +26,36 @@ from dashboard_monitor import (
     _is_target_closed_error,
     navigate_to_dashboard,
 )
+from diagnostics import capture_failure_diagnostics
 from imap_client import ImapClient, SystemClock
 from network_probe import ImapReachabilityProbe
 from vpn import CheckPointClient, ConnectivityController, WarpClient
 
 log = logging.getLogger(__name__)
+
+
+def _diagnostics_log_dir() -> Path:
+    """Directory for failure screenshots: logs beside the app when frozen."""
+    base_dir = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else BASE_DIR
+    )
+    return base_dir / "logs"
+
+
+def _capture_failure(
+    code: str,
+    stage: str,
+    exc: BaseException | None,
+    page: object | None,
+    extra: dict[str, object] | None = None,
+) -> None:
+    """Best-effort failure diagnostics; never masks the primary error."""
+    try:
+        capture_failure_diagnostics(code, stage, exc, page, _diagnostics_log_dir(), extra)
+    except Exception:  # noqa: BLE001 - diagnostics must never raise
+        log.warning("Failure diagnostics capture failed")
 
 
 def _safe_disconnect(resource: object | None, label: str) -> None:
@@ -484,12 +509,15 @@ def main(
         return 0
     except AuthenticationError as exc:
         log.error("Authentication failed (%s)", type(exc).__name__)
+        _capture_failure("AUTH_FATAL", "authentication failed", exc, page)
         return 1
     except RecoveryExhaustedError as exc:
         log.error("Recovery exhausted (%s)", type(exc).__name__)
+        _capture_failure("RECOVERY_FATAL", "recovery exhausted", exc, page)
         return 1
     except RecoveryError as exc:
         log.error("Dashboard recovery failed (%s)", type(exc).__name__)
+        _capture_failure("RECOVERY_FATAL", "dashboard recovery failed", exc, page)
         return 1
     except Exception as exc:  # noqa: BLE001
         cause = getattr(exc, "__cause__", None)
@@ -501,6 +529,7 @@ def main(
             exc,
             exc_info=True,
         )
+        _capture_failure("MONITOR_FATAL", "monitor failed", exc, page)
         return 1
     finally:
         log.info("Cleaning up resources...")

@@ -53,6 +53,7 @@ exe = EXE(
     strip=False,
     upx=True,
     console=True,
+    uac_admin=True,
 )
 
 coll = COLLECT(

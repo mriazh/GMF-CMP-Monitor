@@ -6,16 +6,54 @@ Handles CAS login flow with username/password/OTP authentication.
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import Path
 from typing import Protocol
 from urllib.parse import ParseResult, urlparse
 from zoneinfo import ZoneInfo
 
 from config import APPROVED_CMP_HOST, Settings
+from diagnostics import capture_failure_diagnostics
 
 log = logging.getLogger(__name__)
+
+
+def _diagnostics_log_dir() -> Path:
+    """Directory for failure screenshots: logs beside the app when frozen."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "logs"
+    return Path("logs")
+
+
+def _capture_failure(
+    code: str,
+    stage: str,
+    exc: BaseException | None,
+    page: object | None,
+    extra: dict[str, object] | None = None,
+) -> None:
+    """Best-effort failure diagnostics; never masks the primary error."""
+    try:
+        capture_failure_diagnostics(code, stage, exc, page, _diagnostics_log_dir(), extra)
+    except Exception:  # noqa: BLE001 - diagnostics must never raise
+        log.warning("Failure diagnostics capture failed")
+
+
+def _control_state(page: object) -> dict[str, object]:
+    """Safe submit-control state for diagnostics: booleans only, never values."""
+    state: dict[str, object] = {}
+    try:
+        state["submit_enabled"] = bool(page.is_enabled(INITIAL_SUBMIT_SELECTOR))
+    except Exception:  # noqa: BLE001 - diagnostics must never raise
+        pass
+    try:
+        state["submit_visible"] = bool(page.is_visible(INITIAL_SUBMIT_VISIBLE_SELECTOR))
+    except Exception:  # noqa: BLE001
+        pass
+    return state
 
 
 class Clock(Protocol):
@@ -91,6 +129,9 @@ def _do_authenticate(
                 break
             except Exception as nav_exc:
                 if attempt >= nav_attempts:
+                    _capture_failure(
+                        "AUTH_NAV_FAILED", "navigating to CAS login page", nav_exc, page
+                    )
                     raise
                 log.warning("CAS login navigation attempt %d/%d failed; retrying in 2s (%s)", attempt, nav_attempts, type(nav_exc).__name__)
                 clock.sleep(2.0)
@@ -162,12 +203,25 @@ def _do_authenticate(
                     page.press(PASSWORD_SELECTOR, "Enter")
                     submit_done = True
                 except Exception as enter_exc:
+                    _capture_failure(
+                        "AUTH_SUBMIT_FAILED",
+                        "submitting initial credentials form",
+                        enter_exc,
+                        page,
+                        _control_state(page),
+                    )
                     raise AuthenticationError("Could not submit initial login form") from enter_exc
             log.info("Initial form submitted")
 
             # Wait for OTP form to appear
             current_step = "waiting for OTP form (#token)"
-            page.wait_for_selector("#token", timeout=settings.otp_form_timeout_ms)
+            try:
+                page.wait_for_selector("#token", timeout=settings.otp_form_timeout_ms)
+            except Exception as otp_wait_exc:
+                _capture_failure(
+                    "AUTH_OTP_WAIT_FAILED", "waiting for OTP form (#token)", otp_wait_exc, page
+                )
+                raise
             log.info("OTP form appeared")
         elif auth_outcome == "otp_form":
             log.info("OTP form already present on CAS page")
@@ -201,6 +255,9 @@ def _do_authenticate(
                 page.press("#token", "Enter")
                 otp_submitted = True
             except Exception as enter_exc:
+                _capture_failure(
+                    "AUTH_OTP_SUBMIT_FAILED", "submitting OTP form", enter_exc, page
+                )
                 raise AuthenticationError("Could not submit OTP form") from enter_exc
         log.info("OTP submitted")
 
@@ -221,7 +278,16 @@ def _do_authenticate(
     except Exception as exc:
         log.error("Authentication failure during %s: %s", current_step, type(exc).__name__)
         if isinstance(exc, AuthenticationError):
+            if "products" in current_step:
+                _capture_failure(
+                    "AUTH_PRODUCTS_WAIT_FAILED",
+                    "waiting for products page",
+                    exc,
+                    page,
+                    _control_state(page),
+                )
             raise
+        _capture_failure("AUTH_FAILED", current_step, exc, page, _control_state(page))
         raise AuthenticationError("Authentication failed") from exc
 
 
