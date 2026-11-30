@@ -1209,7 +1209,7 @@ class TestMainVpnLifecycle:
 class TestMainProxyHealing:
     from vpn import ConnectivityController
 
-    def _run_with_vpn(self, vpn_mock, monitor_side_effect, env_extra=None):
+    def _run_with_vpn(self, vpn_mock, monitor_side_effect, env_extra=None, warp_factory=None):
         env = dict(TEST_ENV)
         if env_extra:
             env.update(env_extra)
@@ -1243,13 +1243,18 @@ class TestMainProxyHealing:
 
             import main
 
-            res = main.main(env=env, connectivity_factory=lambda *a: vpn_mock)
+            res = main.main(
+                env=env,
+                warp_factory=warp_factory,
+                connectivity_factory=lambda *a: vpn_mock,
+            )
             return res, vpn_mock, events
 
     def test_restore_auth_connectivity_heals_proxy_in_proxy_mode(self):
         """Startup auth-required path must call ensure_warp_proxy_healthy in proxy mode."""
         from dashboard_monitor import AuthenticationRequiredError
         vpn_mock = MagicMock(spec=self.ConnectivityController)
+        warp_mock = MagicMock()
 
         with patch("main.sync_playwright") as mock_sync, patch(
             "main.authenticate_cmp"
@@ -1277,6 +1282,7 @@ class TestMainProxyHealing:
 
             res = main.main(
                 env={**TEST_ENV, "WARP_MODE": "proxy", "WARP_CLI_PATH": "warp-cli"},
+                warp_factory=lambda *a: warp_mock,
                 connectivity_factory=lambda *a: vpn_mock,
             )
             assert res == 0
@@ -1286,6 +1292,7 @@ class TestMainProxyHealing:
         """RecoveryExhaustedError full reset must force-restart the WARP proxy."""
         from dashboard_monitor import RecoveryExhaustedError
         vpn_mock = MagicMock(spec=self.ConnectivityController)
+        warp_mock = MagicMock()
 
         def monitor_then_interrupt():
             monitor_then_interrupt.calls += 1
@@ -1298,6 +1305,7 @@ class TestMainProxyHealing:
             vpn_mock,
             monitor_then_interrupt,
             env_extra={"WARP_MODE": "proxy", "WARP_CLI_PATH": "warp-cli"},
+            warp_factory=lambda *a: warp_mock,
         )
         assert res == 0
         assert any(e == "heal:True" for e in events)
