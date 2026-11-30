@@ -13,14 +13,38 @@ dashboard view, which produces a false-positive dashboard detection
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from enum import Enum, auto
+from pathlib import Path
 from typing import Callable, Protocol
 from urllib.parse import ParseResult, urlparse
 
 from cmp_auth import AuthenticationError, authenticate_cmp
 from config import APPROVED_CMP_HOST, Settings
+from diagnostics import capture_failure_diagnostics
 from imap_client import OtpProviderProtocol
+
+
+def _diagnostics_log_dir() -> Path:
+    """Directory for failure screenshots: logs beside the app when frozen."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "logs"
+    return Path("logs")
+
+
+def _capture_failure(
+    code: str,
+    stage: str,
+    exc: BaseException | None,
+    page: object | None,
+    extra: dict[str, object] | None = None,
+) -> None:
+    """Best-effort failure diagnostics; never masks the primary error."""
+    try:
+        capture_failure_diagnostics(code, stage, exc, page, _diagnostics_log_dir(), extra)
+    except Exception:  # noqa: BLE001 - diagnostics must never raise
+        log.warning("Failure diagnostics capture failed")
 
 
 class VpnLifecycleProtocol(Protocol):
@@ -788,6 +812,12 @@ class ContinuousMonitor:
                         "Recovery limit (%d) reached after failed navigation",
                         self._settings.recovery_retry_limit,
                     )
+                    _capture_failure(
+                        "MONITOR_RECOVERY_EXHAUSTED",
+                        "recovering to dashboard",
+                        None,
+                        self._page,
+                    )
                     raise RecoveryExhaustedError(
                         f"Maximum recovery attempts ({self._settings.recovery_retry_limit}) exceeded"
                     ) from None
@@ -802,6 +832,12 @@ class ContinuousMonitor:
                     log.error(
                         "Recovery limit (%d) reached after failed navigation",
                         self._settings.recovery_retry_limit,
+                    )
+                    _capture_failure(
+                        "MONITOR_RECOVERY_EXHAUSTED",
+                        "recovering to dashboard",
+                        nav_exc,
+                        self._page,
                     )
                     raise RecoveryExhaustedError(
                         f"Maximum recovery attempts ({self._settings.recovery_retry_limit}) exceeded"
@@ -849,6 +885,7 @@ class ContinuousMonitor:
         except Exception as exc:
             # Do not log raw exception (may contain sensitive data)
             log.error("Monitoring error occurred: %s", type(exc).__name__)
+            _capture_failure("MONITOR_ERROR", "monitoring dashboard", exc, self._page)
             self._consecutive_recoveries += 1
             self._check_recovery_limit()
             raise RecoveryError("Monitoring error occurred") from exc

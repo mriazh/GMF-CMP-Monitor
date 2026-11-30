@@ -70,11 +70,23 @@ def test_pyinstaller_spec_contract() -> None:
     assert "dotenv" in content
     assert "pytest" in content
     assert "console=True" in content
+    assert "uac_admin=True" in content
     assert "options = []" in content
     assert "('v', None, 'OPTION')" not in content
     assert "EXE(" in content
     assert "COLLECT(" in content
     assert "name=\"GMF-CMP-Monitor\"" in content
+
+
+def test_packaging_script_defaults_to_v112_and_ships_diagnostics() -> None:
+    content = _read(PACKAGE_SCRIPT)
+
+    assert '[string]$Version = "1.1.2"' in content
+    allowed_files = _extract_array(content, "AllowedFiles")
+    assert "diagnostics.py" in allowed_files
+    assert "cmp_auth.py" in allowed_files
+    assert "dashboard_monitor.py" in allowed_files
+    assert "vpn.py" in allowed_files
 
 
 def test_build_script_contract() -> None:

@@ -6,6 +6,7 @@ import json
 import logging
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -16,6 +17,13 @@ from urllib.request import Request, urlopen
 from config import Settings
 
 log = logging.getLogger(__name__)
+
+WINDOWS_SERVICE_SCOPES = ("Cloudflare One Client", "CloudflareWARP")
+
+
+def _windows_service_executable() -> str:
+    """PowerShell for an explicit, exact-name service restart."""
+    return "powershell.exe"
 
 
 class VpnError(Exception):
@@ -309,17 +317,89 @@ class WarpClient:
         opener: Callable[..., object] | None = None,
         sleeper: Callable[[float], None] | None = None,
         monotonic: Callable[[], float] | None = None,
+        service_recovery: Callable[[], None] | None = None,
     ) -> None:
         self.settings = settings
         self._runner = runner or _default_runner
         self._opener = opener or urlopen
         self._sleep = sleeper or time.sleep
         self._monotonic = monotonic or time.monotonic
+        self._service_recovery = service_recovery
         self.owned = False
 
     @property
     def executable(self) -> Path | str:
         return self.settings.warp_cli_path or "warp-cli"
+
+    def _service_restart(self) -> None:
+        """Bounded explicit Windows service restart; never a wildcard kill.
+
+        Only the app's configured Cloudflare WARP services are touched, by
+        exact name. On access denied the actionable elevation cause is logged
+        and the primary connect error is preserved by the caller.
+        """
+        if self._service_recovery is not None:
+            self._service_recovery()
+            return
+        if sys.platform != "win32":
+            return
+        for service in WINDOWS_SERVICE_SCOPES:
+            result = _run_command(
+                _windows_service_executable(),
+                [
+                    "-NoProfile",
+                    "-Command",
+                    f"Restart-Service -Name '{service}' -Force",
+                ],
+                self.settings.warp_connect_timeout_seconds,
+                self._runner,
+            )
+            if result.returncode == 0:
+                log.info("Restarted Windows WARP service %s", service)
+                return
+            combined = f"{result.stdout} {result.stderr}".lower()
+            if "access is denied" in combined or "access denied" in combined:
+                log.error(
+                    "Restarting Windows WARP service %s failed: access denied; "
+                    "run the monitor elevated (Administrator) so the service can be recovered",
+                    service,
+                )
+            else:
+                log.warning(
+                    "Restarting Windows WARP service %s failed (%s)",
+                    service,
+                    type(result).__name__,
+                )
+
+    def _connect_once(self) -> bool:
+        """One bounded connect attempt. Returns True when connected."""
+        try:
+            if self.settings.warp_mode.lower() == "proxy":
+                _run_command(
+                    self.executable,
+                    ["mode", "proxy"],
+                    self.settings.warp_connect_timeout_seconds,
+                    self._runner,
+                )
+                _run_command(
+                    self.executable,
+                    ["proxy", "port", str(self.settings.warp_proxy_port)],
+                    self.settings.warp_connect_timeout_seconds,
+                    self._runner,
+                )
+            result = _run_command(
+                self.executable,
+                ["connect"],
+                self.settings.warp_connect_timeout_seconds,
+                self._runner,
+            )
+        except VpnError as exc:
+            log.warning("WARP connect attempt failed (%s)", type(exc).__name__)
+            return False
+        if result.returncode == 0:
+            return True
+        log.warning("WARP connect attempt returned non-zero status")
+        return False
 
     def _status_result(self) -> CommandResult:
         try:
@@ -377,39 +457,31 @@ class WarpClient:
             if not getattr(self, "owned", False):
                 self.owned = False
             return
-        last_error: WarpError | None = None
-        for attempt in range(1, self.settings.warp_retry_limit + 1):
-            try:
-                if self.settings.warp_mode.lower() == "proxy":
-                    _run_command(
-                        self.executable,
-                        ["mode", "proxy"],
-                        self.settings.warp_connect_timeout_seconds,
-                        self._runner,
+        last_error = WarpError("WARP connect failed")
+        attempts = max(1, self.settings.warp_retry_limit)
+        for attempt in range(1, attempts + 1):
+            if self._connect_once():
+                self.owned = True
+                return
+            if attempt < attempts:
+                # Repeated Windows connect failures: recover the stuck service
+                # once per remaining attempt, then re-verify real status.
+                if sys.platform == "win32" or self._service_recovery is not None:
+                    log.warning(
+                        "WARP connect attempt %d/%d failed; attempting bounded Windows service recovery",
+                        attempt,
+                        attempts,
                     )
-                    _run_command(
-                        self.executable,
-                        ["proxy", "port", str(self.settings.warp_proxy_port)],
-                        self.settings.warp_connect_timeout_seconds,
-                        self._runner,
-                    )
-                result = _run_command(
-                    self.executable,
-                    ["connect"],
-                    self.settings.warp_connect_timeout_seconds,
-                    self._runner,
-                )
-            except VpnError as exc:
-                last_error = WarpError("WARP connect failed")
-                last_error.__cause__ = exc
-            else:
-                if result.returncode == 0:
-                    self.owned = True
-                    return
-                last_error = WarpError("WARP connect failed")
-            if attempt < self.settings.warp_retry_limit:
+                    try:
+                        self._service_restart()
+                    except Exception as exc:  # noqa: BLE001 - preserve primary error
+                        log.warning(
+                            "WARP service recovery failed (%s); preserving connect error",
+                            type(exc).__name__,
+                        )
                 self._sleep(self.settings.warp_status_poll_interval_seconds)
-        raise last_error or WarpError("WARP connect failed")
+        log.error("WARP connect failed after %d attempts; primary error preserved", attempts)
+        raise last_error
 
     def wait_until_connected(self) -> WarpStatus:
         deadline = self._monotonic() + self.settings.warp_connect_timeout_seconds
