@@ -105,7 +105,8 @@ class TestMainFatalDiagnostics:
         monkeypatch.setattr(main.sys, "frozen", True, raising=False)
         monkeypatch.setattr(main.sys, "executable", "/opt/gmf/GMF-CMP-Monitor.exe")
 
-        assert main._diagnostics_log_dir() == Path("/opt/gmf/logs")
+        expected = main.Path(main.sys.executable).resolve().parent / "logs"
+        assert main._diagnostics_log_dir() == expected
 
     def test_dev_log_dir_is_base_dir_logs(self, monkeypatch):
         import main
