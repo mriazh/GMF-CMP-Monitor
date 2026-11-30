@@ -1,0 +1,90 @@
+name: Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.1.2). Defaults to the run number."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+
+      - name: Resolve release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          input="${{ github.event.inputs.version }}"
+          if [ -n "$input" ]; then
+            version="${input#v}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            version="${{ github.ref_name }}"
+            version="${version#v}"
+          else
+            version="0.0.${{ github.run_number }}"
+          fi
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "Resolved RELEASE_VERSION=$version"
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Install Playwright Firefox
+        run: python -m playwright install firefox
+
+      - name: Run tests
+        run: python -m pytest -q -m "not live"
+
+      - name: Build EXE
+        run: ./scripts/build_exe.ps1
+
+      - name: Verify requireAdministrator manifest
+        run: |
+          $exe = "dist/GMF-CMP-Monitor/GMF-CMP-Monitor.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Missing $exe" }
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if ($text -notmatch 'requireAdministrator') {
+            throw "requireAdministrator manifest not found in $exe"
+          }
+          Write-Host "requireAdministrator manifest verified in $exe"
+
+      - name: Package portable ZIP
+        run: ./scripts/package_portable.ps1 -Version $env:RELEASE_VERSION -Force
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="$RELEASE_VERSION"
+          tag="v$version"
+          zip="release/GMF-CMP-Monitor-v$version-portable.zip"
+          test -f "$zip"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" "$zip" \
+              --title "GMF CMP Monitor $tag" \
+              --notes "Windows portable build $tag (built by GitHub Actions)."
+          else
+            gh release upload "$tag" "$zip" --clobber
+          fi

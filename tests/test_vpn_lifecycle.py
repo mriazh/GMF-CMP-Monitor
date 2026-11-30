@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 from config import load_settings
 from vpn import ConnectivityController
 
@@ -110,8 +111,13 @@ def test_prepare_reauthentication_settles_and_retries_probe_after_owned_warp_dis
     assert "checkpoint-connect" not in events
 
 
-def test_prepare_reauthentication_leaves_warp_connected_in_proxy_mode():
+def test_prepare_reauthentication_leaves_warp_connected_in_proxy_mode(monkeypatch):
     events: list[str] = []
+
+    def refuse(*args, **kwargs):
+        raise ConnectionRefusedError("proxy port closed in test")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
 
     class Probe:
         def is_reachable(self):
@@ -135,6 +141,9 @@ def test_prepare_reauthentication_leaves_warp_connected_in_proxy_mode():
         Checkpoint(),
         OwnedWarp(),
     )
+    # Proxy port state is irrelevant here: stub the health probe so the test
+    # never opens a real socket to 127.0.0.1:40000.
+    controller.ensure_warp_proxy_healthy = lambda *a, **k: None
     controller.prepare_reauthentication()
 
     assert events == ["probe"]
